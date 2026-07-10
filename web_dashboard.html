@@ -1,0 +1,224 @@
+"""
+Web dashboard for the Telegram Bot Hosting Bot
+-----------------------------------------------
+A small Flask app that lets you manage the same hosted scripts
+(hosted_bots/<user_id>/*.py) from a browser: start, stop, view logs,
+delete, upload.
+
+Requirements:
+    pip install flask
+
+Run (in the same folder as hosting_bot.py, so they share hosted_bots/):
+    python web_dashboard.py
+
+Then open http://localhost:5000
+
+Security note: this has NO login/auth by default. Anyone who can reach
+this port can run/stop/delete scripts and upload new code, which means
+they can execute arbitrary code on your server. Do not expose this
+publicly without adding authentication (e.g. flask-login, or put it
+behind a reverse proxy with basic auth) and TLS.
+"""
+
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+from flask import Flask, render_template_string, request, redirect, url_for, flash
+
+BASE_DIR = Path("hosted_bots")
+BASE_DIR.mkdir(exist_ok=True)
+
+# Simple fixed "account" for the dashboard — hosted_bots/<OWNER_ID>/
+# Change this if you want the dashboard to manage a specific Telegram
+# user's scripts, or extend this app with real multi-user auth.
+OWNER_ID = os.environ.get("DASHBOARD_OWNER_ID", "dashboard")
+
+running_processes: dict[str, dict] = {}
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET", "change-me")
+
+
+def owner_dir() -> Path:
+    d = BASE_DIR / str(OWNER_ID)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+PAGE = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Bot Hosting Dashboard</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; background:#0f1115; color:#e6e6e6;}
+    h1 { font-size: 1.4rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #2a2d34; }
+    .status-running { color: #4ade80; font-weight: 600; }
+    .status-stopped { color: #9ca3af; }
+    form.inline { display: inline; }
+    button { cursor: pointer; border: none; padding: 6px 10px; border-radius: 6px; font-size: 0.85rem; margin-right: 4px; }
+    .btn-run { background: #16a34a; color: white; }
+    .btn-stop { background: #dc2626; color: white; }
+    .btn-logs { background: #2563eb; color: white; }
+    .btn-del { background: #4b5563; color: white; }
+    .upload-box { margin-top: 24px; padding: 16px; background: #1a1d24; border-radius: 8px; }
+    .flash { background:#1e293b; padding:8px 12px; border-radius:6px; margin-bottom:10px; }
+    pre { background:#000; color:#0f0; padding:12px; border-radius:6px; overflow-x:auto; max-height:300px; }
+  </style>
+</head>
+<body>
+  <h1>🤖 Bot Hosting Dashboard</h1>
+
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      {% for m in messages %}<div class="flash">{{ m }}</div>{% endfor %}
+    {% endif %}
+  {% endwith %}
+
+  <table>
+    <tr><th>Script</th><th>Status</th><th>Actions</th></tr>
+    {% for name, status in scripts %}
+    <tr>
+      <td>{{ name }}</td>
+      <td class="{{ 'status-running' if status else 'status-stopped' }}">
+        {{ 'Running' if status else 'Stopped' }}
+      </td>
+      <td>
+        <form class="inline" method="post" action="{{ url_for('run_script', name=name) }}">
+          <button class="btn-run" type="submit" {{ 'disabled' if status else '' }}>Run</button>
+        </form>
+        <form class="inline" method="post" action="{{ url_for('stop_script', name=name) }}">
+          <button class="btn-stop" type="submit" {{ '' if status else 'disabled' }}>Stop</button>
+        </form>
+        <a class="btn-logs" style="text-decoration:none;color:white;padding:6px 10px;border-radius:6px;" href="{{ url_for('view_logs', name=name) }}">Logs</a>
+        <form class="inline" method="post" action="{{ url_for('delete_script', name=name) }}" onsubmit="return confirm('Delete {{name}}?');">
+          <button class="btn-del" type="submit">Delete</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3">No scripts uploaded yet.</td></tr>
+    {% endfor %}
+  </table>
+
+  <div class="upload-box">
+    <h3>Upload a .py script</h3>
+    <form method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data">
+      <input type="file" name="file" accept=".py" required>
+      <button class="btn-run" type="submit">Upload</button>
+    </form>
+  </div>
+</body>
+</html>
+"""
+
+LOGS_PAGE = """
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Logs — {{ name }}</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1115;color:#eee;max-width:720px;margin:40px auto;}
+pre{background:#000;color:#0f0;padding:12px;border-radius:6px;overflow-x:auto;white-space:pre-wrap;}
+a{color:#60a5fa;}</style>
+</head>
+<body>
+  <p><a href="{{ url_for('index') }}">&larr; Back</a></p>
+  <h2>Logs — {{ name }}</h2>
+  <pre>{{ log_text }}</pre>
+</body>
+</html>
+"""
+
+
+def is_running(name: str) -> bool:
+    entry = running_processes.get(name)
+    return bool(entry and entry["process"].poll() is None)
+
+
+@app.route("/")
+def index():
+    scripts = sorted(p.stem for p in owner_dir().glob("*.py"))
+    data = [(name, is_running(name)) for name in scripts]
+    return render_template_string(PAGE, scripts=data)
+
+
+@app.route("/run/<name>", methods=["POST"])
+def run_script(name):
+    script = owner_dir() / f"{name}.py"
+    if not script.exists():
+        flash(f"No script named {name}.")
+        return redirect(url_for("index"))
+
+    if is_running(name):
+        flash(f"{name} is already running.")
+        return redirect(url_for("index"))
+
+    logfile = owner_dir() / f"{name}.log"
+    log_fh = open(logfile, "w")
+    proc = subprocess.Popen(
+        ["python3", str(script)],
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(owner_dir()),
+    )
+    running_processes[name] = {"process": proc, "log_fh": log_fh}
+    flash(f"Started {name} (pid {proc.pid}).")
+    return redirect(url_for("index"))
+
+
+@app.route("/stop/<name>", methods=["POST"])
+def stop_script(name):
+    entry = running_processes.get(name)
+    if not entry or entry["process"].poll() is not None:
+        flash(f"{name} is not running.")
+        return redirect(url_for("index"))
+
+    entry["process"].send_signal(signal.SIGTERM)
+    try:
+        entry["process"].wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        entry["process"].kill()
+    entry["log_fh"].close()
+    flash(f"Stopped {name}.")
+    return redirect(url_for("index"))
+
+
+@app.route("/logs/<name>")
+def view_logs(name):
+    logfile = owner_dir() / f"{name}.log"
+    text = logfile.read_text()[-5000:] if logfile.exists() else "(no logs yet)"
+    return render_template_string(LOGS_PAGE, name=name, log_text=text)
+
+
+@app.route("/delete/<name>", methods=["POST"])
+def delete_script(name):
+    if is_running(name):
+        flash("Stop it first before deleting.")
+        return redirect(url_for("index"))
+
+    for p in (owner_dir() / f"{name}.py", owner_dir() / f"{name}.log"):
+        if p.exists():
+            p.unlink()
+    flash(f"Deleted {name}.")
+    return redirect(url_for("index"))
+
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    file = request.files.get("file")
+    if not file or not file.filename.endswith(".py"):
+        flash("Please upload a .py file.")
+        return redirect(url_for("index"))
+
+    dest = owner_dir() / file.filename
+    file.save(str(dest))
+    flash(f"Uploaded {file.filename}.")
+    return redirect(url_for("index"))
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
